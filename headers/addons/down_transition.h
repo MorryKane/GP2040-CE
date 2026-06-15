@@ -42,6 +42,8 @@ private:
     bool     overlapActive  = false;   // currently in L+D+R?
     uint32_t overlapStart   = 0;       // ms timestamp when L+D+R began
     uint16_t overlapButtons = 0;       // button snapshot at overlap entry
+
+    bool     udBlockActive  = false;   // latched: UP-before-DOWN attack block
 };
 
 #endif // DOWN_TRANSITION_H_

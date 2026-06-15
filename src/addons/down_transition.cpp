@@ -3,8 +3,8 @@
 #include "pico/time.h"
 
 // =====================================================================
-//  Attack-button mask for the "UP+DOWN -> reject attacks" rule below.
-//  Defined here (not in the header) so the header stays untouched.
+//  Attack-button mask for the "UP-before-DOWN -> reject attacks" rule.
+//  Defined here (not in the header) so the header stays minimal.
 //
 //  Default = the 8 action buttons (B1-B4 + L1/R1/L2/R2).
 //  Start/Select (S1/S2), Home (A1/A2) and L3/R3 are intentionally
@@ -29,6 +29,7 @@ void DownTransitionAddon::setup()
     timerStart     = 0;
     suppressMask   = 0;
     triggerButtons = 0;
+    udBlockActive  = false;
 }
 
 // Runs every input loop, BEFORE the core gamepad processing (SOCD, d-pad mode,
@@ -46,20 +47,37 @@ void DownTransitionAddon::preprocess()
     const bool left  = origDpad & GAMEPAD_MASK_LEFT;
     const bool right = origDpad & GAMEPAD_MASK_RIGHT;
 
+    const bool prevUp    = prevDpad & GAMEPAD_MASK_UP;
     const bool prevDown  = prevDpad & GAMEPAD_MASK_DOWN;
     const bool prevLeft  = prevDpad & GAMEPAD_MASK_LEFT;
     const bool prevRight = prevDpad & GAMEPAD_MASK_RIGHT;
 
     // =================================================================
-    //  RULE: UP + DOWN pressed simultaneously (physical, pre-SOCD),
-    //  regardless of LEFT/RIGHT -> reject all attack buttons this loop.
+    //  RULE: block attacks while UP+DOWN are both held, but ONLY when
+    //  UP was held BEFORE DOWN. If DOWN was held first, do nothing.
     //
-    //  Stateless: it bites only while both are physically held. The
-    //  instant either direction releases, attacks register normally.
-    //  Only buttons are touched; the direction is left to SOCD.
+    //  Order can't be read from one loop, so we latch the decision at
+    //  the moment we ENTER the both-held state (the loop where both are
+    //  held but the previous loop wasn't):
+    //    - prevUp && !prevDown -> DOWN was just added after UP -> block.
+    //    - otherwise (DOWN first, or exact same-loop press) -> no block.
+    //  The latch holds while both stay down and clears the instant
+    //  either releases, so a later re-press re-derives order fresh.
+    //  LEFT/RIGHT are irrelevant here, exactly as before.
     // =================================================================
     if (up && down) {
-        gamepad->state.buttons &= ~DOWN_TRANSITION_ATTACK_MASK;
+        if (!(prevUp && prevDown)) {
+            // Just entered the both-held state: decide order now.
+            udBlockActive = (prevUp && !prevDown);
+        }
+        // else: still both-held, keep the latched decision.
+
+        if (udBlockActive) {
+            gamepad->state.buttons &= ~DOWN_TRANSITION_ATTACK_MASK;
+        }
+    } else {
+        // Not both held -> drop the latch.
+        udBlockActive = false;
     }
 
     // =================================================================
