@@ -43,7 +43,10 @@ private:
     uint32_t overlapStart   = 0;       // ms timestamp when L+D+R began
     uint16_t overlapButtons = 0;       // button snapshot at overlap entry
 
-    bool     udBlockActive  = false;   // latched: UP-before-DOWN attack block
+    // UP-before-DOWN attack block. Latched true on entry into the both-held
+    // state only when UP was already held and DOWN is the new addition;
+    // cleared the instant either direction releases.
+    bool     udBlockActive  = false;   // block attacks while UP+DOWN held?
 };
 
 #endif // DOWN_TRANSITION_H_

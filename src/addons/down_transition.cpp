@@ -29,17 +29,32 @@ void DownTransitionAddon::setup()
     timerStart     = 0;
     suppressMask   = 0;
     triggerButtons = 0;
+    overlapActive  = false;
+    overlapStart   = 0;
+    overlapButtons = 0;
     udBlockActive  = false;
 }
 
 // Runs every input loop, BEFORE the core gamepad processing (SOCD, d-pad mode,
-// analog conversion).
+// analog conversion). Goal: between an opposite pair of down-diagonals the
+// game must see a DOWN-only span of ~DOWN_TRANSITION_WINDOW_MS — no more, no
+// less. Two things can contribute to that span:
+//
+//   (a) an L+D+R overlap, which SOCD-neutral already converts to DOWN-only;
+//   (b) our suppression of the newly pressed opposite horizontal.
+//
+// They share ONE budget: the window is timestamped from the moment the
+// DOWN-only output actually began. For a direct flip (no overlap) that is the
+// release of the old horizontal; for a roll-through it is the overlap entry.
+// A fast 3ms roll-through therefore gets ~14ms of added suppression (gap
+// guaranteed even if the overlap fell between game samples), while a slow
+// 20ms roll-through gets none (no redundant stacking, no eaten diagonal).
 void DownTransitionAddon::preprocess()
 {
     Gamepad *gamepad = Storage::getInstance().GetGamepad();
 
     const uint8_t  origDpad = gamepad->state.dpad;      // physical d-pad this loop
-    const uint16_t buttons  = gamepad->state.buttons;   // snapshot (pre-modification)
+    const uint16_t buttons  = gamepad->state.buttons;
     const uint32_t now      = to_ms_since_boot(get_absolute_time());
 
     const bool up    = origDpad & GAMEPAD_MASK_UP;
@@ -55,19 +70,16 @@ void DownTransitionAddon::preprocess()
     // =================================================================
     //  RULE: block attacks while UP+DOWN are both held, but ONLY when
     //  UP was held BEFORE DOWN. If DOWN was held first, do nothing.
-    //
-    //  Order can't be read from one loop, so we latch the decision at
-    //  the moment we ENTER the both-held state (the loop where both are
-    //  held but the previous loop wasn't):
-    //    - prevUp && !prevDown -> DOWN was just added after UP -> block.
-    //    - otherwise (DOWN first, or exact same-loop press) -> no block.
-    //  The latch holds while both stay down and clears the instant
-    //  either releases, so a later re-press re-derives order fresh.
-    //  LEFT/RIGHT are irrelevant here, exactly as before.
+    //  Latch the decision on ENTRY into the both-held state (order can't
+    //  be read from a single loop). Independent of F1 below: it only
+    //  touches state.buttons, never the d-pad, and uses no F1 state.
+    //  LEFT/RIGHT are irrelevant. Inert for any 1<->3 transition.
     // =================================================================
     if (up && down) {
         if (!(prevUp && prevDown)) {
             // Just entered the both-held state: decide order now.
+            //   prevUp && !prevDown -> DOWN added after UP -> block.
+            //   otherwise (DOWN first, or same-loop press) -> no block.
             udBlockActive = (prevUp && !prevDown);
         }
         // else: still both-held, keep the latched decision.
@@ -76,33 +88,59 @@ void DownTransitionAddon::preprocess()
             gamepad->state.buttons &= ~DOWN_TRANSITION_ATTACK_MASK;
         }
     } else {
-        // Not both held -> drop the latch.
-        udBlockActive = false;
+        udBlockActive = false;   // not both held -> drop the latch
     }
 
-    // =================================================================
-    //  FEATURE 1: flipping LEFT<->RIGHT while DOWN is held forces a
-    //  DOWN-only gap by briefly rejecting the opposite horizontal.
-    //  The prevRight/prevLeft gates skip arming when SOCD already
-    //  manufactured the gap during an L+D+R roll-through overlap.
-    // =================================================================
+    // ---- 0. Track the L+D+R overlap ----
+    // While L+D+R is held, SOCD-neutral outputs DOWN-only, so the down-only
+    // span begins at overlap entry. Snapshot the buttons here too, so a button
+    // pressed mid-overlap still cancels the suppression after arming.
+    const bool overlapNow = down && left && right;
+    if (overlapNow && !overlapActive) {
+        overlapActive  = true;
+        overlapStart   = now;
+        overlapButtons = buttons;
+    } else if (!overlapNow) {
+        overlapActive = false;   // overlapStart/overlapButtons stay valid for
+                                 // the arm logic on this exact loop (see below)
+    }
+
+    // ---- 1. Arm: a horizontal was released while DOWN stays held ----
+    // Fires on a direct LEFT+DOWN -> RIGHT+DOWN flip (no pure-DOWN frame
+    // needed) AND on a roll-through exit (L+D+R -> D+R). The difference is
+    // only where the window is timestamped from.
     if (!timerActive && down && prevDown) {
-        if (prevLeft && !left && !prevRight) {
-            // Was LEFT+DOWN (no RIGHT overlap), LEFT now released: reject RIGHT.
-            timerActive    = true;
-            timerStart     = now;
-            suppressMask   = GAMEPAD_MASK_RIGHT;
-            triggerButtons = buttons;
-        } else if (prevRight && !right && !prevLeft) {
-            // Was RIGHT+DOWN (no LEFT overlap), RIGHT now released: reject LEFT.
-            timerActive    = true;
-            timerStart     = now;
-            suppressMask   = GAMEPAD_MASK_LEFT;
-            triggerButtons = buttons;
+        if (prevLeft && !left) {
+            // LEFT released while DOWN held: briefly reject RIGHT.
+            timerActive  = true;
+            suppressMask = GAMEPAD_MASK_RIGHT;
+            if (prevRight) {
+                // Roll-through: DOWN-only output (via SOCD) has been running
+                // since the overlap began — backdate the window to then.
+                timerStart     = overlapStart;
+                triggerButtons = overlapButtons;
+            } else {
+                // Direct flip / clean release: the span starts now.
+                timerStart     = now;
+                triggerButtons = buttons;
+            }
+        } else if (prevRight && !right) {
+            // RIGHT released while DOWN held: briefly reject LEFT.
+            timerActive  = true;
+            suppressMask = GAMEPAD_MASK_LEFT;
+            if (prevLeft) {
+                timerStart     = overlapStart;
+                triggerButtons = overlapButtons;
+            } else {
+                timerStart     = now;
+                triggerButtons = buttons;
+            }
         }
     }
 
-    // While the window is open: suppress, cancel, or expire.
+    // ---- 2. While the window is open: suppress, cancel, or expire ----
+    // Note: a roll-through longer than the window arms already-expired and is
+    // cancelled right here on the same loop — by design, zero added delay.
     if (timerActive) {
         const bool expired = (uint32_t)(now - timerStart) >= DOWN_TRANSITION_WINDOW_MS;
 
@@ -121,6 +159,6 @@ void DownTransitionAddon::preprocess()
         }
     }
 
-    // ---- Remember the PHYSICAL d-pad (pre-modification) for next loop ----
+    // ---- 3. Remember the PHYSICAL d-pad (pre-suppression) for next loop ----
     prevDpad = origDpad;
 }
